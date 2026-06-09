@@ -6,14 +6,16 @@ Drag, drop, convert. Clean, fast, cross-platform.
 
 ## Features
 
-- **osu!mania (.osu) → Etterna (.sm)** — Full conversion including timing, holds, SV, metadata
-- **Etterna (.sm) → osu!mania (.osu)** — Round-trip conversion
-- **Metadata mapping** — Title, artist, creator, difficulty, preview point
-- **BPM changes** — Multiple tempo changes fully supported
-- **Hold/Long notes** — Accurate start/end translation
-- **SV (Scroll Velocity)** — Green line conversion
-- **Background references** — Preserved across formats
-- **Modern UI** — Smooth animations, dark theme, drag-and-drop
+- **osu!mania (.osu / .osz) → Etterna (.sm)** — timing, holds, BPM changes, metadata
+- **Etterna (.sm) → osu!mania (.osu)** — round-trip conversion
+- **Metadata mapping** — title, artist, creator, difficulty, preview point
+- **BPM changes** — multiple tempo changes supported (notes snapped to 192nds)
+- **Hold/Long notes** — start/end translation
+- **Background references** — preserved across formats
+- **Modern UI** — smooth animations, dark theme, drag-and-drop
+
+> Note: SV (scroll velocity) is not converted in the osu → .sm direction —
+> the .sm format has no equivalent of osu's green lines.
 
 ## Prerequisites
 
@@ -28,7 +30,7 @@ Drag, drop, convert. Clean, fast, cross-platform.
 
 ```bash
 # Clone and install
-git clone https://github.com/YOUR_USER/henkan.git
+git clone https://github.com/kaanreal/henkan.git
 cd henkan
 npm install
 

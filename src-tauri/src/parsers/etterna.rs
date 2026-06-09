@@ -14,12 +14,8 @@ pub fn parse_sm(content: &str) -> Result<Beatmap> {
     beatmap.title = headers.get("TITLE").cloned().unwrap_or_default();
     beatmap.artist = headers.get("ARTIST").cloned().unwrap_or_default();
     beatmap.creator = headers.get("CREDIT").cloned().unwrap_or_default();
-    if let Some(translit) = headers.get("TITLETRANSLIT") {
-        if !translit.is_empty() {
-            beatmap.difficulty_name = translit.clone();
-        }
-    }
-    beatmap.source = headers.get("GAME").cloned().unwrap_or_default();
+    // the converter stores the osu "Source" field in #GENRE
+    beatmap.source = headers.get("GENRE").cloned().unwrap_or_default();
 
     beatmap.audio_filename = headers.get("MUSIC").cloned().unwrap_or_default();
     beatmap.background_filename = headers.get("BACKGROUND").cloned().or_else(|| {
@@ -56,17 +52,22 @@ pub fn parse_sm(content: &str) -> Result<Beatmap> {
 }
 
 fn parse_headers(content: &str) -> std::collections::HashMap<String, String> {
+    // Values routinely span multiple lines (#BPMS is almost always written
+    // one change per line), so scan #KEY:VALUE; pairs across the whole file
+    // instead of line by line.
     let mut headers = std::collections::HashMap::new();
+    let mut rest = content;
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') && trimmed.contains(':') {
-            let without_hash = &trimmed[1..];
-            if let Some((key, mut rest)) = without_hash.split_once(':') {
-                rest = rest.trim_end_matches(';');
-                headers.insert(key.to_uppercase().to_string(), rest.trim().to_string());
-            }
+    while let Some(hash) = rest.find('#') {
+        let after = &rest[hash + 1..];
+        let Some(colon) = after.find(':') else { break };
+        let key = after[..colon].trim().to_uppercase();
+        let value_part = &after[colon + 1..];
+        let end = value_part.find(';').unwrap_or(value_part.len());
+        if key != "NOTES" {
+            headers.entry(key).or_insert_with(|| value_part[..end].trim().to_string());
         }
+        rest = &value_part[end.min(value_part.len())..];
     }
 
     headers
@@ -106,10 +107,11 @@ fn detect_keys(notes_section: &str) -> u32 {
     let first_line = notes_section.lines().next().unwrap_or("");
     match first_line.trim().trim_matches(':').trim().trim_matches('"') {
         "dance-single" => 4,
+        "dance-solo" => 6,
         "dance-double" => 8,
         "pump-single" => 5,
         "pump-double" => 10,
-        "kbx-single" => 7,
+        "kb7-single" | "kbx-single" => 7,
         _ => 4,
     }
 }
@@ -185,7 +187,7 @@ fn build_timing(
         }
 
         points.push(TimingPoint {
-            time_ms: current_time.max(0.0),
+            time_ms: current_time,
             beat_length: 60_000.0 / bpm,
             meter: 4,
             uninherited: true,
@@ -202,12 +204,48 @@ fn parse_notes_data(
     stops: &[(f64, f64)],
     offset: f64,
 ) -> Option<Vec<Note>> {
-    let lines: Vec<&str> = notes_section.lines().collect();
-    if lines.len() < 5 {
+    // The 5 chart header fields (steptype, description, difficulty, meter,
+    // radar) come first; everything after is note rows grouped into measures
+    // separated by ',' lines.
+    let mut data_lines = notes_section
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .peekable();
+
+    // Header fields all end with ':' (steptype, description, difficulty,
+    // meter, radar); note rows never do. Some files omit fields, so skip by
+    // shape rather than by a fixed count.
+    let mut skipped = 0;
+    while skipped < 5 && data_lines.peek().is_some_and(|l| l.ends_with(':')) {
+        data_lines.next();
+        skipped += 1;
+    }
+    if skipped == 0 {
         return None;
     }
 
-    let chart_lines: Vec<&str> = lines[5..].to_vec();
+    let mut measures: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in data_lines {
+        if line == ";" {
+            break;
+        }
+        if line == "," {
+            measures.push(std::mem::take(&mut current));
+            continue;
+        }
+        let row = line.trim_end_matches([',', ';']);
+        if !row.is_empty() {
+            current.push(row);
+        }
+        if row.len() != line.len() && line.ends_with(',') {
+            measures.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        measures.push(current);
+    }
 
     let mut notes: Vec<Note> = Vec::new();
     let mut beats_accumulated: f64 = 0.0;
@@ -215,13 +253,7 @@ fn parse_notes_data(
     let mut in_hold = vec![false; keys as usize];
     let mut hold_start_time = vec![0.0_f64; keys as usize];
 
-    for measure_str in &chart_lines {
-        let measure = measure_str.trim();
-        if measure == "," || measure == ";" || measure.is_empty() {
-            continue;
-        }
-
-        let rows: Vec<&str> = measure.lines().collect();
+    for rows in &measures {
         if rows.is_empty() {
             beats_accumulated += 4.0;
             continue;
@@ -229,7 +261,7 @@ fn parse_notes_data(
         let rows_per_measure = rows.len() as f64;
 
         for (row_idx, row) in rows.iter().enumerate() {
-            let beat_in_measure = row_idx as f64 / rows_per_measure;
+            let beat_in_measure = row_idx as f64 / rows_per_measure * 4.0;
             let current_beat = beats_accumulated + beat_in_measure;
             let time = beat_to_ms(current_beat, bpms, stops, offset);
 
@@ -333,7 +365,7 @@ fn beat_to_ms(
             } else {
                 time += beat_diff * (60_000.0 / bpm);
             }
-            return time.max(0.0);
+            return time;
         }
 
         let next_beat = if i + 1 < bpms.len() {
@@ -355,7 +387,7 @@ fn beat_to_ms(
         prev_beat = next_beat;
     }
 
-    time.max(0.0)
+    time
 }
 
 #[cfg(test)]
@@ -402,5 +434,27 @@ mod tests {
         assert!(!beatmap.notes.is_empty());
         let holds: Vec<_> = beatmap.notes.iter().filter(|n| n.hold).collect();
         assert_eq!(holds.len(), 1);
+
+        // 8 rows in the two measures at 120 BPM (2000ms per measure):
+        // row 1 of measure 0 = 500ms, row 0 of measure 1 = 2000ms
+        let taps: Vec<f64> = beatmap.notes.iter().filter(|n| !n.hold).map(|n| n.time_ms).collect();
+        assert!((taps[0] - 500.0).abs() < 1.0, "first tap at {}ms", taps[0]);
+        assert!((taps[3] - 2000.0).abs() < 1.0, "fourth tap at {}ms", taps[3]);
+    }
+
+    #[test]
+    fn test_parse_multiline_bpms() {
+        // real .sm files write one BPM change per line
+        let content = "#TITLE:Multi;\n#OFFSET:0.000;\n#BPMS:0.000=120.000,\n4.000=240.000\n;\n#NOTES:\n dance-single:\n :\n Hard:\n 10:\n 0,0,0,0,0:\n1000\n0100\n0010\n0001\n,\n1000\n0100\n0010\n0001\n;\n";
+        let beatmap = parse_sm(content).unwrap();
+        assert_eq!(beatmap.timing_points.len(), 2, "expected 2 BPM points");
+        assert!((beatmap.timing_points[0].bpm() - 120.0).abs() < 0.01);
+        assert!((beatmap.timing_points[1].bpm() - 240.0).abs() < 0.01);
+        // second BPM at beat 4 = 2000ms at 120 BPM
+        assert!((beatmap.timing_points[1].time_ms - 2000.0).abs() < 0.01);
+        assert_eq!(beatmap.notes.len(), 8);
+        // measure 2 starts at beat 4: 2000ms + 250ms per row at 240 BPM
+        assert!((beatmap.notes[4].time_ms - 2000.0).abs() < 0.01);
+        assert!((beatmap.notes[5].time_ms - 2250.0).abs() < 0.01);
     }
 }

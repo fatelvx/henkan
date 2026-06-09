@@ -36,7 +36,10 @@ pub fn convert(beatmap: &Beatmap) -> Result<String> {
         }
     }
 
-    writeln!(out, "#OFFSET:{:.3};", offset)?;
+    // SM convention: beat 0 occurs at time -OFFSET seconds.
+    // compute_offset returns the time of beat 0 (≤ 0), so negate it here.
+    let sm_offset = if offset == 0.0 { 0.0 } else { -offset };
+    writeln!(out, "#OFFSET:{:.3};", sm_offset)?;
     writeln!(out, "#SAMPLESTART:{:.3};", beatmap.preview_time / 1000.0)?;
     writeln!(out, "#SAMPLELENGTH:10.000;")?;
     writeln!(out, "#SELECTABLE:YES;")?;
@@ -65,8 +68,10 @@ pub fn convert(beatmap: &Beatmap) -> Result<String> {
     let step_type = match beatmap.keys {
         4 => "dance-single",
         5 => "pump-single",
-        7 => "kbx-single",
+        6 => "dance-solo",
+        7 => "kb7-single",
         8 => "dance-double",
+        10 => "pump-double",
         _ => "dance-single",
     };
 
@@ -99,9 +104,9 @@ fn escape(s: &str) -> String {
 }
 
 fn compute_offset(beatmap: &Beatmap) -> f64 {
-    // Etterna seeks to the OFFSET position when starting a song.
-    // A positive offset causes it to skip the audio intro, so we
-    // ensure OFFSET is always ≤ 0 by subtracting whole 4-beat measures.
+    // Returns the time (seconds) at which beat 0 occurs. We pull it back by
+    // whole 4-beat measures until it is ≤ 0 so that notes placed before the
+    // first timing point still land on non-negative beats.
     let first_tp = beatmap
         .timing_points
         .iter()
@@ -237,12 +242,9 @@ fn compute_meter(beatmap: &Beatmap) -> u32 {
     }
 }
 
-fn find_active_timing<'a>(time_ms: f64, tps: &'a [TimingPoint]) -> Option<&'a TimingPoint> {
-    tps.iter()
-        .filter(|tp| tp.uninherited && tp.beat_length > 0.0)
-        .rfind(|tp| tp.time_ms <= time_ms)
-        .or_else(|| tps.iter().find(|tp| tp.uninherited && tp.beat_length > 0.0))
-}
+// SM's maximum note resolution: 192nds per measure (48 slots per beat).
+const SLOTS_PER_BEAT: i64 = 48;
+const SLOTS_PER_MEASURE: i64 = SLOTS_PER_BEAT * 4;
 
 fn notes_to_measures(beatmap: &Beatmap, beat_shift: f64) -> String {
     if beatmap.notes.is_empty() {
@@ -251,161 +253,70 @@ fn notes_to_measures(beatmap: &Beatmap, beat_shift: f64) -> String {
 
     let keys = beatmap.keys as usize;
     let tps = &beatmap.timing_points;
+
+    // Every note time is converted to one global beat position (across all
+    // BPM changes), then snapped to the nearest 192nd-of-a-measure slot.
+    let slot_of = |time_ms: f64| -> i64 {
+        let beat = ms_to_beat(time_ms, tps) + beat_shift;
+        (beat * SLOTS_PER_BEAT as f64).round() as i64
+    };
+
     let end = beatmap.notes.iter()
         .map(|n| n.hold_end_ms.unwrap_or(n.time_ms))
-        .fold(0.0, f64::max) + 2000.0;
+        .fold(0.0, f64::max);
+    let num_meas = ((slot_of(end) / SLOTS_PER_MEASURE) + 1).max(1) as usize;
 
-    let max_beat = ms_to_beat(end, tps) + beat_shift;
-    let num_meas = (max_beat / 4.0).ceil() as usize;
-    if num_meas == 0 { return "0000\n".to_string(); }
+    let mut grid: Vec<Vec<Vec<char>>> =
+        vec![vec![vec!['0'; keys]; SLOTS_PER_MEASURE as usize]; num_meas];
 
-    // row-count per measure: detect snap from notes using the active timing point at each note's time
-    // iterate from highest to lowest snap so we keep the finest resolution.
-    // Uses integer grid-slot arithmetic for measure index (same as note placement).
-    let mut rows_per_measure = vec![4usize; num_meas];
+    let mut place = |slot: i64, col: usize, ch: char| -> bool {
+        if slot < 0 { return false; }
+        let mi = (slot / SLOTS_PER_MEASURE) as usize;
+        if mi >= num_meas { return false; }
+        let si = (slot % SLOTS_PER_MEASURE) as usize;
+        grid[mi][si][col] = ch;
+        true
+    };
+
     for note in &beatmap.notes {
-        if let Some(tp) = find_active_timing(note.time_ms, tps) {
-            let bl = tp.beat_length;
-            for snap in [48, 32, 24, 16, 12, 8, 6, 4] {
-                let slot_ms = bl / snap as f64;
-                let offset = note.time_ms - tp.time_ms;
-                let grid_pos = (offset / slot_ms).round();
-                let expected = tp.time_ms + grid_pos * slot_ms;
-                if (expected - note.time_ms).abs() < 2.0 {
-                    // Same grid-slot arithmetic as note placement — beats + beat_shift in slots
-                    let shift_slots = (beat_shift * snap as f64).round() as i64;
-                    let total_slots = grid_pos as i64 + shift_slots;
-                    let mi = (total_slots / ((snap * 4) as i64)) as usize;
-                    if mi < num_meas && (snap as usize) > rows_per_measure[mi] {
-                        rows_per_measure[mi] = snap as usize;
-                    }
-                    break;
-                }
-            }
-        } else {
-            let b = ms_to_beat(note.time_ms, tps) + beat_shift;
-            if b < 0.0 { continue; }
-            let mi = (b / 4.0).floor() as usize;
-            if mi >= num_meas { continue; }
-            let bi = b - (mi as f64 * 4.0);
-            for snap in [48, 32, 24, 16, 12, 8, 6, 4] {
-                let snapped = (bi * snap as f64 / 4.0).round() / snap as f64 * 4.0;
-                if (snapped - bi).abs() < 0.01 {
-                    if (snap as usize) > rows_per_measure[mi] {
-                        rows_per_measure[mi] = snap as usize;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    // allocate measures
-    let mut measures: Vec<Vec<Vec<char>>> = Vec::with_capacity(num_meas);
-    for r in &rows_per_measure {
-        let mut m = Vec::with_capacity(*r);
-        for _ in 0..*r {
-            m.push(vec!['0'; keys]);
-        }
-        measures.push(m);
-    }
-
-    // ── place all hold heads and tap notes ──
-    for note in &beatmap.notes {
-        let b = ms_to_beat(note.time_ms, tps) + beat_shift;
-        if b < 0.0 { continue; }
-        let mut mi = (b / 4.0).floor() as usize;
-        if mi >= num_meas { continue; }
-
         let col = note.column as usize;
-        let mut ri = if let Some(tp) = find_active_timing(note.time_ms, tps) {
-            let nrows = rows_per_measure[mi];
-            // Integer grid-slot arithmetic avoids float-rounding at measure boundaries.
-            let slot_ms = tp.beat_length / nrows as f64;
-            let slots_from_tp = ((note.time_ms - tp.time_ms) / slot_ms).round() as i64;
-            let slots_per_measure = (nrows * 4) as i64;
-            let shift_slots = (beat_shift * nrows as f64).round() as i64;
-            let total_slots = slots_from_tp + shift_slots;
+        if col >= keys { continue; }
+        let s = slot_of(note.time_ms);
 
-            if total_slots >= 0 {
-                let mi_from_slots = (total_slots / slots_per_measure) as usize;
-                let ri_from_slots = (total_slots % slots_per_measure) as usize / 4;
-                if mi_from_slots < num_meas && mi_from_slots != mi {
-                    // Slots-based and beat-based measures differ — use slots-based position
-                    mi = mi_from_slots;
-                    let actual_nrows = rows_per_measure[mi];
-                    ri_from_slots.min(actual_nrows - 1)
-                } else {
-                    ri_from_slots.min(nrows - 1)
+        match note.hold_end_ms.filter(|_| note.hold) {
+            Some(end_ms) => {
+                let e = slot_of(end_ms);
+                if e <= s {
+                    // hold shorter than half a 192nd — degrade to a tap
+                    place(s, col, '1');
+                } else if place(s, col, '2') {
+                    place(e, col, '3');
                 }
-            } else {
-                0
             }
-        } else {
-            // no timing point — fallback to beat-based with floor
-            let nrows = rows_per_measure[mi];
-            let bi = b - (mi as f64 * 4.0);
-            ((bi / 4.0) * nrows as f64).floor() as usize
-        };
-
-        let nrows = measures[mi].len();
-        if ri >= nrows { ri = nrows - 1; }
-        if note.hold {
-            measures[mi][ri][col] = '2';
-        } else {
-            measures[mi][ri][col] = '1';
+            None => { place(s, col, '1'); }
         }
     }
 
-    // place hold tails (overwrites any '1'/'2' at the same position since
-    // in SM a hold-release '3' is the only character needed at that time)
-    for note in &beatmap.notes {
-        if let Some(end) = note.hold_end_ms {
-            let eb = ms_to_beat(end, tps) + beat_shift;
-            if eb < 0.0 { continue; }
-            let mut emi = (eb / 4.0).floor() as usize;
-            if emi >= num_meas { continue; }
-
-            let col = note.column as usize;
-            let mut eri = if let Some(tp) = find_active_timing(end, tps) {
-                let nrows = rows_per_measure[emi];
-                let slot_ms = tp.beat_length / nrows as f64;
-                let slots_from_tp = ((end - tp.time_ms) / slot_ms).round() as i64;
-                let slots_per_measure = (nrows * 4) as i64;
-                let shift_slots = (beat_shift * nrows as f64).round() as i64;
-                let total_slots = slots_from_tp + shift_slots;
-                if total_slots >= 0 {
-                    let mi_from_slots = (total_slots / slots_per_measure) as usize;
-                    let ri_from_slots = (total_slots % slots_per_measure) as usize / 4;
-                    if mi_from_slots < num_meas && mi_from_slots != emi {
-                        emi = mi_from_slots;
-                        let actual_nrows = rows_per_measure[emi];
-                        ri_from_slots.min(actual_nrows - 1)
-                    } else {
-                        ri_from_slots.min(nrows - 1)
-                    }
-                } else {
-                    0
-                }
-            } else {
-                let nrows = rows_per_measure[emi];
-                let ebi = eb - (emi as f64 * 4.0);
-                ((ebi / 4.0) * nrows as f64).floor() as usize
-            };
-
-            let nrows = measures[emi].len();
-            if eri >= nrows { eri = nrows - 1; }
-            if eri < measures[emi].len() && col < measures[emi][eri].len() {
-                measures[emi][eri][col] = '3';
-            }
-        }
-    }
-
-    // render
+    // Per measure, compress the 192-slot grid down to the coarsest row count
+    // that still holds every occupied slot.
     let mut out = String::new();
-    for (i, m) in measures.iter().enumerate() {
-        for row in m {
-            let line: String = row.iter().collect();
+    for (i, measure) in grid.iter().enumerate() {
+        let occupied: Vec<usize> = measure.iter().enumerate()
+            .filter(|(_, row)| row.iter().any(|&c| c != '0'))
+            .map(|(si, _)| si)
+            .collect();
+
+        let rows = [4usize, 8, 12, 16, 24, 32, 48, 64, 96, 192].iter()
+            .copied()
+            .find(|r| {
+                let step = SLOTS_PER_MEASURE as usize / r;
+                occupied.iter().all(|si| si % step == 0)
+            })
+            .unwrap_or(192);
+
+        let step = SLOTS_PER_MEASURE as usize / rows;
+        for ri in 0..rows {
+            let line: String = measure[ri * step].iter().collect();
             out.push_str(&line);
             out.push('\n');
         }
@@ -600,6 +511,63 @@ CircleSize:4
     }
 
     #[test]
+    fn test_multi_bpm_roundtrip_keeps_note_times() {
+        // Regression test for the "random notes spammed" bug: with more than
+        // one BPM timing point, the old slot arithmetic wrapped notes from
+        // later sections back into early measures. Notes here sit on 4ths,
+        // 8ths and 16ths across a 120 → 150 BPM change at 4000ms.
+        let osu = r#"osu file format v14
+
+[General]
+AudioFilename: audio.mp3
+Mode: 3
+
+[Metadata]
+Title:Multi BPM
+Artist:Test
+Creator:Mapper
+Version:4K
+Source:
+
+[Difficulty]
+CircleSize:4
+
+[TimingPoints]
+0,500,4,0,0,100,1,0
+4000,400,4,0,0,100,1,0
+
+[HitObjects]
+64,192,0,1,0,0:0:0:0:
+192,192,250,1,0,0:0:0:0:
+320,192,500,1,0,0:0:0:0:
+448,192,1000,1,0,0:0:0:0:
+64,192,1125,1,0,0:0:0:0:
+192,192,2000,128,0,3000:0:0:0:0:
+320,192,4000,1,0,0:0:0:0:
+448,192,4200,1,0,0:0:0:0:
+64,192,4400,1,0,0:0:0:0:
+192,192,6000,1,0,0:0:0:0:
+"#;
+        let bm = parse_osu(osu).unwrap();
+        let sm = convert(&bm).unwrap();
+        let reparsed = crate::parsers::etterna::parse_sm(&sm).unwrap();
+
+        assert_eq!(reparsed.notes.len(), bm.notes.len(),
+            "note count changed in roundtrip: {} vs {}\n{}",
+            reparsed.notes.len(), bm.notes.len(), sm);
+
+        for (orig, rt) in bm.notes.iter().zip(reparsed.notes.iter()) {
+            assert!((orig.time_ms - rt.time_ms).abs() < 3.0,
+                "note drifted: {}ms -> {}ms\n{}", orig.time_ms, rt.time_ms, sm);
+            assert_eq!(orig.column, rt.column, "column changed for note at {}ms", orig.time_ms);
+        }
+
+        let hold = reparsed.notes.iter().find(|n| n.hold).expect("hold lost in roundtrip");
+        assert!((hold.time_ms - 2000.0).abs() < 3.0);
+        assert!((hold.hold_end_ms.unwrap() - 3000.0).abs() < 3.0);
+    }
+
+    #[test]
     fn test_converter_with_notes_before_tp() {
         // Simulates the user's laura les - Haunted map:
         // first TP at 752ms, BPM 154.4, notes starting at 169ms
@@ -638,8 +606,9 @@ CircleSize:4
         // BPMS check
         assert!(sm.contains("#BPMS:"), "BPMS line missing");
         assert!(sm.contains("0.000="), "first BPM should be at beat 0");
-        // OFFSET should be negative (shifted back by 1 measure so beat 0 precedes audio)
-        assert!(sm.contains("#OFFSET:-"), "offset should be negative (beat 0 before audio)");
+        // beat 0 sits before the audio start (negative time), and SM stores
+        // OFFSET = -time_of_beat0, so the written OFFSET must be positive
+        assert!(sm.contains("#OFFSET:0.802"), "expected OFFSET 0.802, got:\n{}", sm);
         // Notes count in the measures (at least 8 '1's for 8 tap notes)
         let note_count = sm.matches('1').count();
         assert!(note_count >= 8, "expected at least 8 notes, got {}", note_count);

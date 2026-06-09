@@ -51,36 +51,54 @@ pub fn convert(beatmap: &Beatmap) -> Result<String> {
 
     output.push_str("[TimingPoints]\n");
 
-    let mut sorted_timing = beatmap.timing_points.clone();
-    sorted_timing.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+    // collect BPM points and SV (inherited) points, then emit them in one
+    // time-sorted list — osu expects [TimingPoints] in chronological order,
+    // with the uninherited point first when both share a timestamp
+    let mut lines: Vec<(f64, u8, String)> = Vec::new();
 
-    for tp in &sorted_timing {
+    for tp in &beatmap.timing_points {
         let beat_length = if tp.beat_length > 0.0 {
             tp.beat_length
         } else {
             -100.0
         };
-        output.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
-            tp.time_ms as i64,
-            beat_length,
-            tp.meter,
-            0,
-            0,
-            100,
-            if tp.uninherited { 1 } else { 0 },
-            0
+        lines.push((
+            tp.time_ms,
+            if tp.uninherited { 0 } else { 1 },
+            format!(
+                "{},{},{},{},{},{},{},{}",
+                tp.time_ms as i64,
+                beat_length,
+                tp.meter,
+                0,
+                0,
+                100,
+                if tp.uninherited { 1 } else { 0 },
+                0
+            ),
         ));
     }
 
     for sv in &beatmap.sv_events {
+        if sv.multiplier <= 0.0 {
+            continue;
+        }
         let sv_beat_length = -100.0 / sv.multiplier;
-        output.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
-            sv.time_ms as i64,
-            sv_beat_length,
-            4, 0, 0, 100, 0, 0
+        lines.push((
+            sv.time_ms,
+            1,
+            format!("{},{},{},{},{},{},{},{}", sv.time_ms as i64, sv_beat_length, 4, 0, 0, 100, 0, 0),
         ));
+    }
+
+    lines.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    for (_, _, line) in &lines {
+        output.push_str(line);
+        output.push('\n');
     }
 
     output.push_str("\n");

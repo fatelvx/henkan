@@ -159,10 +159,14 @@ fn export_beatmap(
     fs::create_dir_all(&export_path)
         .map_err(|e| format!("Failed to create export dir: {}", e))?;
 
-    // Write converted beatmap
-    let sm_filename = format!("{}.sm", safe_name);
-    fs::write(export_path.join(&sm_filename), &converted_content)
-        .map_err(|e| format!("Failed to write .sm: {}", e))?;
+    // Write converted beatmap (osu source converts to .sm, sm source to .osu)
+    let out_ext = match beatmap.source_format {
+        SourceFormat::OsuMania => "sm",
+        SourceFormat::Etterna => "osu",
+    };
+    let out_filename = format!("{}.{}", safe_name, out_ext);
+    fs::write(export_path.join(&out_filename), &converted_content)
+        .map_err(|e| format!("Failed to write .{}: {}", out_ext, e))?;
 
     // Copy audio
     copy_media(&beatmap.source_dir, &config.audio_filename, &export_path, &config.audio_filename)?;
