@@ -28,18 +28,29 @@ export interface Beatmap {
   tags: string
   audio_filename: string
   background_filename: string | null
+  banner_filename: string | null
+  source_dir: string
   timing_points: TimingPoint[]
   sv_events: SVEvent[]
   preview_time: number
   lead_in_ms: number
   keys: number
   notes: Note[]
+  duration_ms: number
   source_format: SourceFormat
 }
 
-export type ConvertDirection = 'osu-to-etterna' | 'etterna-to-osu'
-
-export interface ConversionResult {
-  content: string
-  filename: string
+export interface ExportConfig {
+  title: string
+  artist: string
+  creator: string
+  difficulty_name: string
+  source: string
+  tags: string
+  audio_filename: string
+  background_filename: string | null
+  banner_filename: string | null
+  cdtitle_filename: string | null
 }
+
+export type ConvertDirection = 'osu-to-etterna' | 'etterna-to-osu'

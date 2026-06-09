@@ -26,6 +26,8 @@ pub fn parse_sm(content: &str) -> Result<Beatmap> {
         headers.get("BANNER").cloned()
     });
 
+    beatmap.banner_filename = headers.get("BANNER").cloned();
+
     let offset: f64 = headers.get("OFFSET").and_then(|s| s.parse().ok()).unwrap_or(0.0);
 
     let sample_start: f64 = headers
@@ -49,6 +51,7 @@ pub fn parse_sm(content: &str) -> Result<Beatmap> {
         beatmap.difficulty_name = difficulty_name;
     }
 
+    beatmap.compute_duration();
     Ok(beatmap)
 }
 

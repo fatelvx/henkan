@@ -55,6 +55,11 @@ body {
   100% { background-position: 200% 0; }
 }
 
+@keyframes zoom {
+  0% { transform: scale(1); }
+  100% { transform: scale(1.05); }
+}
+
 .animate-fade-in {
   animation: fade-in 0.4s ease-out both;
 }

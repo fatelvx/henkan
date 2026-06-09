@@ -20,7 +20,7 @@ export function BeatmapInfo({ beatmap }: BeatmapInfoProps) {
         { label: 'Notes', value: `${tapCount + holdCount} (${tapCount} taps, ${holdCount} holds)` },
         { label: 'BPM Changes', value: `${bpmChanges}` },
         { label: 'Timing Points', value: `${beatmap.timing_points.length}` },
-        { label: 'Duration', value: `${(beatmap.duration_ms() / 1000).toFixed(1)}s` },
+        { label: 'Duration', value: `${(beatmap.duration_ms / 1000).toFixed(1)}s` },
       ].map((item, i) => (
         <div
           key={item.label}

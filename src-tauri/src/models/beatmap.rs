@@ -23,6 +23,10 @@ pub struct Beatmap {
     // File references
     pub audio_filename: String,
     pub background_filename: Option<String>,
+    pub banner_filename: Option<String>,
+
+    // Source paths (for resolving relative refs)
+    pub source_dir: String,
 
     // Timing
     pub timing_points: Vec<TimingPoint>,
@@ -34,6 +38,9 @@ pub struct Beatmap {
     pub keys: u32,
     pub notes: Vec<Note>,
 
+    // Computed
+    pub duration_ms: f64,
+
     // Source tracking
     pub source_format: SourceFormat,
 }
@@ -42,6 +49,20 @@ pub struct Beatmap {
 pub enum SourceFormat {
     OsuMania,
     Etterna,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportConfig {
+    pub title: String,
+    pub artist: String,
+    pub creator: String,
+    pub difficulty_name: String,
+    pub source: String,
+    pub tags: String,
+    pub audio_filename: String,
+    pub background_filename: Option<String>,
+    pub banner_filename: Option<String>,
+    pub cdtitle_filename: Option<String>,
 }
 
 impl Beatmap {
@@ -55,20 +76,24 @@ impl Beatmap {
             tags: String::new(),
             audio_filename: String::new(),
             background_filename: None,
+            banner_filename: None,
+            source_dir: String::new(),
             timing_points: Vec::new(),
             sv_events: Vec::new(),
             preview_time: 0.0,
             lead_in_ms: 0.0,
             keys,
             notes: Vec::new(),
+            duration_ms: 0.0,
             source_format: SourceFormat::OsuMania,
         }
     }
 
-    pub fn duration_ms(&self) -> f64 {
-        self.notes
+    pub fn compute_duration(&mut self) {
+        self.duration_ms = self
+            .notes
             .iter()
             .map(|n| n.hold_end_ms.unwrap_or(n.time_ms))
-            .fold(0.0, f64::max)
+            .fold(0.0, f64::max);
     }
 }

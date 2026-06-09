@@ -1,128 +1,60 @@
 use crate::models::beatmap::Beatmap;
+use crate::models::timing::TimingPoint;
 use anyhow::Result;
+use std::fmt::Write;
 
 pub fn convert(beatmap: &Beatmap) -> Result<String> {
-    let mut output = String::new();
+    let mut out = String::new();
 
-    output.push_str("#TITLE:");
-    output.push_str(&escape_sm(&beatmap.title));
-    output.push_str(";\n");
-
-    output.push_str("#SUBTITLE:;\n");
-    output.push_str("#ARTIST:");
-    output.push_str(&escape_sm(&beatmap.artist));
-    output.push_str(";\n");
-
-    output.push_str("#TITLETRANSLIT:");
-    output.push_str(&escape_sm(&beatmap.difficulty_name));
-    output.push_str(";\n");
-
-    output.push_str("#ARTISTTRANSLIT:;\n");
-    output.push_str("#CREDIT:");
-    output.push_str(&escape_sm(&beatmap.creator));
-    output.push_str(";\n");
-
-    output.push_str("#MUSIC:");
-    output.push_str(&escape_sm(&beatmap.audio_filename));
-    output.push_str(";\n");
+    // ── headers ──────────────────────────────────────────────
+    writeln!(out, "#TITLE:{};", escape(&beatmap.title))?;
+    writeln!(out, "#SUBTITLE:{};", escape(&beatmap.difficulty_name))?;
+    writeln!(out, "#ARTIST:{};", escape(&beatmap.artist))?;
+    writeln!(out, "#TITLETRANSLIT:{};", escape(&beatmap.title))?;
+    writeln!(out, "#SUBTITLETRANSLIT:{};", escape(&beatmap.difficulty_name))?;
+    writeln!(out, "#ARTISTTRANSLIT:{};", escape(&beatmap.artist))?;
+    writeln!(out, "#GENRE:{};", escape(&beatmap.source))?;
+    writeln!(out, "#CREDIT:{};", escape(&beatmap.creator))?;
+    writeln!(out, "#MUSIC:{};", escape(&beatmap.audio_filename))?;
 
     if let Some(ref bg) = beatmap.background_filename {
-        output.push_str(&format!("#BACKGROUND:{};\n", escape_sm(bg)));
+        writeln!(out, "#BACKGROUND:{};", escape(bg))?;
+    }
+    if let Some(ref bn) = beatmap.banner_filename {
+        writeln!(out, "#BANNER:{};", escape(bn))?;
+    }
+    if let Some(ref bn) = beatmap.background_filename {
+        if beatmap.banner_filename.is_none() {
+            writeln!(out, "#BANNER:{};", escape(bn))?;
+        }
     }
 
-    output.push_str("#OFFSET:0.000;\n");
-    output.push_str(&format!(
-        "#SAMPLESTART:{:.3};\n",
-        beatmap.preview_time / 1000.0
-    ));
-    output.push_str("#SAMPLELENGTH:10.000;\n");
-    output.push_str("#SELECTABLE:YES;\n");
+    let offset = compute_offset(beatmap);
+    writeln!(out, "#OFFSET:{:.3};", offset)?;
+    writeln!(out, "#SAMPLESTART:{:.3};", beatmap.preview_time / 1000.0)?;
+    writeln!(out, "#SAMPLELENGTH:10.000;")?;
+    writeln!(out, "#SELECTABLE:YES;")?;
 
+    // ── BPMS ─────────────────────────────────────────────────
     let bpms = compute_bpms(beatmap);
-    output.push_str("#BPMS:");
-    let bpm_strs: Vec<String> = bpms
-        .iter()
-        .map(|(beat, bpm)| format!("{:.3}={:.3}", beat, bpm))
-        .collect();
-    output.push_str(&bpm_strs.join(","));
-    output.push_str(";\n");
-
-    let stops = compute_stops(beatmap);
-    output.push_str("#STOPS:");
-    let stop_strs: Vec<String> = stops
-        .iter()
-        .map(|(beat, sec)| format!("{:.3}={:.3}", beat, sec))
-        .collect();
-    output.push_str(&stop_strs.join(","));
-    output.push_str(";\n");
-
-    output.push_str("#DISPLAYBPM:;\n");
-
-    output.push_str(&generate_notes_section(beatmap, &bpms, &stops));
-
-    Ok(output)
-}
-
-fn escape_sm(s: &str) -> String {
-    s.replace(';', "\\;")
-}
-
-fn compute_bpms(beatmap: &Beatmap) -> Vec<(f64, f64)> {
-    let mut bpms = Vec::new();
-
-    for point in &beatmap.timing_points {
-        if point.uninherited && point.beat_length > 0.0 {
-            let bpm = 60_000.0 / point.beat_length;
-            let beat = ms_to_beat(point.time_ms, &beatmap.timing_points);
-            bpms.push((beat, bpm));
-        }
+    out.push_str("#BPMS:");
+    for (i, &(b, bpm)) in bpms.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&format!("{:.3}={:.3}", b, bpm));
     }
+    writeln!(out, ";")?;
 
-    if bpms.is_empty() {
-        bpms.push((0.0, 120.0));
-    }
+    // ── STOPS ────────────────────────────────────────────────
+    writeln!(out, "#STOPS:;")?;
 
-    bpms
-}
+    // ── BGCHANGES / FGCHANGES ────────────────────────────────
+    writeln!(out, "#BGCHANGES:;")?;
+    writeln!(out, "#FGCHANGES:;")?;
 
-fn compute_stops(_beatmap: &Beatmap) -> Vec<(f64, f64)> {
-    Vec::new()
-}
+    // ── DISPLAYBPM ──────────────────────────────────────────
+    writeln!(out, "#DISPLAYBPM:;")?;
 
-fn ms_to_beat(time_ms: f64, timing_points: &[crate::models::timing::TimingPoint]) -> f64 {
-    if timing_points.is_empty() {
-        return time_ms / 500.0;
-    }
-
-    let mut beat: f64 = 0.0;
-    let mut prev_time: f64 = 0.0;
-    let mut prev_bpm: f64 = 60_000.0 / timing_points[0].beat_length;
-
-    for point in timing_points {
-        if !point.uninherited || point.beat_length <= 0.0 {
-            continue;
-        }
-        if time_ms <= point.time_ms {
-            let dt = time_ms - prev_time;
-            beat += dt / prev_bpm;
-            return beat;
-        }
-        let dt = point.time_ms - prev_time;
-        beat += dt / prev_bpm;
-        prev_time = point.time_ms;
-        prev_bpm = 60_000.0 / point.beat_length;
-    }
-
-    let dt = time_ms - prev_time;
-    beat += dt / prev_bpm;
-    beat
-}
-
-fn generate_notes_section(
-    beatmap: &Beatmap,
-    bpms: &[(f64, f64)],
-    _stops: &[(f64, f64)],
-) -> String {
+    // ── NOTES ────────────────────────────────────────────────
     let step_type = match beatmap.keys {
         4 => "dance-single",
         5 => "pump-single",
@@ -131,34 +63,106 @@ fn generate_notes_section(
         _ => "dance-single",
     };
 
-    let difficulty_name = if beatmap.difficulty_name.is_empty() {
+    let diff_name = if beatmap.difficulty_name.is_empty() {
         "Converted"
     } else {
         &beatmap.difficulty_name
     };
 
     let meter = compute_meter(beatmap);
+    writeln!(out, "#NOTES:")?;
+    writeln!(out, "    {}:", step_type)?;
+    writeln!(out, "    {}:", diff_name)?;
+    writeln!(out, "    {}:", meter)?;
+    writeln!(out, "    0,0,0,0,0:")?;
 
-    let mut output = String::new();
-    output.push_str(&format!("#NOTES:\n    {}:\n    {}:\n    {}:\n    0.777,0.444,0.111,0.111,0.222:\n", step_type, difficulty_name, meter));
+    let measures = notes_to_measures(beatmap, &bpms);
+    out.push_str(&measures);
+    writeln!(out, ";")?;
 
-    let measures = notes_to_measures(beatmap, bpms);
-    output.push_str(&measures);
-    output.push_str(";\n");
+    Ok(out)
+}
 
-    output
+// ── helpers ─────────────────────────────────────────────────
+
+fn escape(s: &str) -> String {
+    s.replace(';', "\\;").replace('\n', " ").replace('\r', "")
+}
+
+fn compute_offset(beatmap: &Beatmap) -> f64 {
+    let first = beatmap.notes.iter().map(|n| n.time_ms).fold(f64::MAX, f64::min);
+    if first == f64::MAX { 0.0 } else { first / 1000.0 }
+}
+
+fn compute_bpms(beatmap: &Beatmap) -> Vec<(f64, f64)> {
+    let mut bpms = Vec::new();
+    let tps = &beatmap.timing_points;
+
+    if tps.is_empty() {
+        return vec![(0.0, 120.0)];
+    }
+
+    for tp in tps {
+        if tp.uninherited && tp.beat_length > 0.0 {
+            let bpm = 60_000.0 / tp.beat_length;
+            let beat = ms_to_beat(tp.time_ms, tps);
+            bpms.push((beat, bpm));
+        }
+    }
+
+    if bpms.is_empty() {
+        bpms.push((0.0, 120.0));
+    }
+
+    // ensure first BPM is at beat 0
+    if !bpms.is_empty() && bpms[0].0 > 0.01 {
+        bpms.insert(0, (0.0, bpms[0].1));
+    }
+
+    bpms
+}
+
+fn ms_to_beat(time_ms: f64, tps: &[TimingPoint]) -> f64 {
+    if tps.is_empty() {
+        return time_ms / 500.0;
+    }
+
+    let relevant: Vec<&TimingPoint> = tps.iter().filter(|tp| tp.uninherited && tp.beat_length > 0.0).collect();
+    if relevant.is_empty() {
+        return time_ms / 500.0;
+    }
+
+    if time_ms <= relevant[0].time_ms {
+        let bpm = 60_000.0 / relevant[0].beat_length;
+        return time_ms * bpm / 60_000.0;
+    }
+
+    let mut beat = relevant[0].time_ms * 60_000.0 / relevant[0].beat_length;
+
+    for i in 0..relevant.len() - 1 {
+        let cur = relevant[i];
+        let next = relevant[i + 1];
+        if time_ms <= next.time_ms {
+            let dt = time_ms - cur.time_ms;
+            let ppb = relevant[i].beat_length; // ms per beat
+            beat += dt / ppb;
+            return beat;
+        }
+        let dt = next.time_ms - cur.time_ms;
+        beat += dt / cur.beat_length;
+    }
+
+    let last = relevant[relevant.len() - 1];
+    let dt = time_ms - last.time_ms;
+    beat += dt / last.beat_length;
+    beat
 }
 
 fn compute_meter(beatmap: &Beatmap) -> u32 {
-    let tap_count = beatmap
-        .notes
-        .iter()
-        .filter(|n| !n.hold)
-        .count() as f64;
-    let duration = beatmap.duration_ms() / 1000.0;
-    if duration > 0.0 {
-        let nps = tap_count / duration;
-        (nps / 2.0).round().max(1.0) as u32
+    let taps = beatmap.notes.iter().filter(|n| !n.hold).count() as f64;
+    let dur = beatmap.duration_ms / 1000.0;
+    if dur > 0.0 {
+        (taps / dur / 2.0).round().max(1.0) as u32
     } else {
         1
     }
@@ -169,86 +173,107 @@ fn notes_to_measures(beatmap: &Beatmap, _bpms: &[(f64, f64)]) -> String {
         return "0000\n".to_string();
     }
 
-    let keys = beatmap.keys;
-    let end_time = beatmap
-        .notes
-        .iter()
+    let keys = beatmap.keys as usize;
+    let tps = &beatmap.timing_points;
+    let end = beatmap.notes.iter()
         .map(|n| n.hold_end_ms.unwrap_or(n.time_ms))
-        .fold(0.0, f64::max)
-        + 1000.0;
+        .fold(0.0, f64::max) + 2000.0;
 
-    let max_beat = ms_to_beat(end_time, &beatmap.timing_points);
-    let num_measures = (max_beat / 4.0).ceil() as usize;
+    let max_beat = ms_to_beat(end, tps);
+    let num_meas = (max_beat / 4.0).ceil() as usize;
+    if num_meas == 0 { return "0000\n".to_string(); }
 
-    let mut measures: Vec<Vec<Vec<char>>> = Vec::with_capacity(num_measures);
-    for _ in 0..num_measures {
-        let mut measure: Vec<Vec<char>> = Vec::new();
-        for _ in 0..4 {
-            measure.push(vec!['0'; keys as usize]);
+    // row-count per measure: detect snap from notes
+    let mut rows_per_measure = vec![4usize; num_meas];
+    for note in &beatmap.notes {
+        let b = ms_to_beat(note.time_ms, tps);
+        let mi = (b / 4.0).floor() as usize;
+        if mi >= num_meas { continue; }
+        let bi = b - (mi as f64 * 4.0);
+        // find best snap
+        for snap in [48, 32, 24, 16, 12, 8, 6, 4] {
+            let snapped = (bi * snap as f64 / 4.0).round() / snap as f64 * 4.0;
+            if (snapped - bi).abs() < 0.001 {
+                if (snap as usize) > rows_per_measure[mi] {
+                    rows_per_measure[mi] = snap as usize;
+                }
+                break;
+            }
         }
-        measures.push(measure);
     }
 
+    // allocate measures
+    let mut measures: Vec<Vec<Vec<char>>> = Vec::with_capacity(num_meas);
+    for r in &rows_per_measure {
+        let mut m = Vec::with_capacity(*r);
+        for _ in 0..*r {
+            m.push(vec!['0'; keys]);
+        }
+        measures.push(m);
+    }
+
+    // place notes
+    let mut hold_col = vec![false; keys];
+    let mut hold_start = vec![0.0f64; keys];
+
     for note in &beatmap.notes {
-        let time = note.time_ms;
-        let beat = ms_to_beat(time, &beatmap.timing_points);
-        let measure_idx = (beat / 4.0).floor() as usize;
-        if measure_idx >= num_measures {
-            continue;
-        }
-
-        let beat_in_measure = beat - (measure_idx as f64 * 4.0);
-        let measure_rows = measure_count(beat_in_measure);
-
-        let row_in_measure = ((beat_in_measure / 4.0) * measure_rows as f64) as usize;
-        let row_in_measure = row_in_measure.min(measure_rows - 1);
-
-        if row_in_measure >= measures[measure_idx].len() {
-            continue;
-        }
-
+        let b = ms_to_beat(note.time_ms, tps);
+        let mi = (b / 4.0).floor() as usize;
+        if mi >= num_meas { continue; }
+        let bi = b - (mi as f64 * 4.0);
+        let nrows = measures[mi].len();
+        let ri = ((bi / 4.0) * nrows as f64).round() as usize;
+        let ri = ri.min(nrows - 1);
         let col = note.column as usize;
 
         if note.hold {
-            measures[measure_idx][row_in_measure][col] = '2';
+            measures[mi][ri][col] = '2';
+            hold_col[col] = true;
+            hold_start[col] = note.time_ms;
         } else {
-            measures[measure_idx][row_in_measure][col] = '1';
+            if hold_col[col] {
+                // close dangling hold
+                let mi2 = mi;
+                let ri2 = if ri > 0 { ri - 1 } else { 0 };
+                if mi2 < num_meas && ri2 < measures[mi2].len() {
+                    measures[mi2][ri2][col] = '3';
+                }
+                hold_col[col] = false;
+            }
+            measures[mi][ri][col] = '1';
         }
     }
 
+    // place hold tails
     for note in &beatmap.notes {
         if let Some(end) = note.hold_end_ms {
-            let end_beat = ms_to_beat(end, &beatmap.timing_points);
-            let end_measure_idx = (end_beat / 4.0).floor() as usize;
-            if end_measure_idx >= num_measures {
-                continue;
+            let eb = ms_to_beat(end, tps);
+            let emi = (eb / 4.0).floor() as usize;
+            if emi >= num_meas { continue; }
+            let ebi = eb - (emi as f64 * 4.0);
+            let nrows = measures[emi].len();
+            let eri = ((ebi / 4.0) * nrows as f64).round() as usize;
+            let eri = eri.min(nrows - 1);
+            if eri < measures[emi].len() && (note.column as usize) < measures[emi][eri].len() {
+                measures[emi][eri][note.column as usize] = '3';
             }
-            let end_beat_in_measure = end_beat - (end_measure_idx as f64 * 4.0);
-            let end_rows = measure_count(end_beat_in_measure);
-            let end_row = ((end_beat_in_measure / 4.0) * end_rows as f64) as usize;
-            let end_row = end_row.min(end_rows - 1);
-
-            if end_row < measures[end_measure_idx].len() {
-                measures[end_measure_idx][end_row][note.column as usize] = '3';
-            }
+            hold_col[note.column as usize] = false;
         }
     }
 
-    let mut output = String::new();
-    for (i, measure) in measures.iter().enumerate() {
-        for row in measure {
+    // render
+    let mut out = String::new();
+    for (i, m) in measures.iter().enumerate() {
+        for row in m {
             let line: String = row.iter().collect();
-            output.push_str(&line);
-            output.push('\n');
+            out.push_str(&line);
+            out.push('\n');
         }
-        if i < num_measures - 1 {
-            output.push_str(",\n");
+        if i < num_meas - 1 {
+            out.push_str(",\n");
         }
     }
-
-    output
+    out
 }
 
-fn measure_count(_beat_in_measure: f64) -> usize {
-    4
-}
+

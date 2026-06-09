@@ -4,6 +4,10 @@ use anyhow::Result;
 use std::collections::HashMap;
 
 pub fn parse_osu(content: &str) -> Result<Beatmap> {
+    parse_osu_with_source(content, "")
+}
+
+pub fn parse_osu_with_source(content: &str, source_dir: &str) -> Result<Beatmap> {
     let sections = split_sections(content);
 
     let general = parse_general(sections.get("General").map(|s| s.as_str()).unwrap_or(""));
@@ -51,7 +55,15 @@ pub fn parse_osu(content: &str) -> Result<Beatmap> {
     beatmap.sv_events = sv_events;
     beatmap.notes = hit_objects;
     beatmap.source_format = crate::models::beatmap::SourceFormat::OsuMania;
+    beatmap.source_dir = source_dir.to_string();
 
+    // extract background from [Events]
+    let events = sections.get("Events").map(|s| s.as_str()).unwrap_or("");
+    if let Some(bg) = parse_background(events) {
+        beatmap.background_filename = Some(bg);
+    }
+
+    beatmap.compute_duration();
     Ok(beatmap)
 }
 
@@ -237,6 +249,26 @@ fn parse_hit_objects(content: &str, keys: u32) -> Vec<Note> {
 
     notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
     notes
+}
+
+fn parse_background(events_section: &str) -> Option<String> {
+    for line in events_section.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        // Format: 0,0,"filename.jpg",0,0
+        if !trimmed.starts_with("0,0,") {
+            continue;
+        }
+        let rest = trimmed.strip_prefix("0,0,")?;
+        if let Some(quoted) = rest.strip_prefix('"') {
+            if let Some((name, _)) = quoted.split_once('"') {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
