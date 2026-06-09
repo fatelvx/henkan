@@ -1,0 +1,403 @@
+use crate::models::beatmap::{Beatmap, Note};
+use crate::models::timing::TimingPoint;
+use anyhow::Result;
+
+pub fn parse_sm(content: &str) -> Result<Beatmap> {
+    let raw = content.replace("\r\n", "\n");
+    let headers = parse_headers(&raw);
+    let notes_str = extract_notes_section(&raw);
+
+    let keys = detect_keys(&notes_str);
+    let mut beatmap = Beatmap::new(keys);
+    beatmap.source_format = crate::models::beatmap::SourceFormat::Etterna;
+
+    beatmap.title = headers.get("TITLE").cloned().unwrap_or_default();
+    beatmap.artist = headers.get("ARTIST").cloned().unwrap_or_default();
+    beatmap.creator = headers.get("CREDIT").cloned().unwrap_or_default();
+    if let Some(translit) = headers.get("TITLETRANSLIT") {
+        if !translit.is_empty() {
+            beatmap.difficulty_name = translit.clone();
+        }
+    }
+    beatmap.source = headers.get("GAME").cloned().unwrap_or_default();
+
+    beatmap.audio_filename = headers.get("MUSIC").cloned().unwrap_or_default();
+    beatmap.background_filename = headers.get("BACKGROUND").cloned().or_else(|| {
+        headers.get("BANNER").cloned()
+    });
+
+    let offset: f64 = headers.get("OFFSET").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+
+    let sample_start: f64 = headers
+        .get("SAMPLESTART")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    beatmap.preview_time = sample_start * 1000.0;
+
+    let bpm_changes = parse_bpms(headers.get("BPMS").unwrap_or(&String::new()));
+    let stops = parse_stops(headers.get("STOPS").unwrap_or(&String::new()));
+
+    let timing_points = build_timing(&bpm_changes, &stops, offset);
+    beatmap.timing_points = timing_points;
+
+    if let Some(notes) = parse_notes_data(&notes_str, keys, &bpm_changes, &stops, offset) {
+        beatmap.notes = notes;
+    }
+
+    let difficulty_name = detect_difficulty(&notes_str);
+    if !difficulty_name.is_empty() {
+        beatmap.difficulty_name = difficulty_name;
+    }
+
+    Ok(beatmap)
+}
+
+fn parse_headers(content: &str) -> std::collections::HashMap<String, String> {
+    let mut headers = std::collections::HashMap::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') && trimmed.contains(':') {
+            let without_hash = &trimmed[1..];
+            if let Some((key, mut rest)) = without_hash.split_once(':') {
+                rest = rest.trim_end_matches(';');
+                headers.insert(key.to_uppercase().to_string(), rest.trim().to_string());
+            }
+        }
+    }
+
+    headers
+}
+
+fn extract_notes_section(content: &str) -> String {
+    let mut in_notes = false;
+    let mut depth = 0;
+    let mut result = String::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("#NOTES:") {
+            in_notes = true;
+            depth = 0;
+            result.clear();
+            continue;
+        }
+
+        if in_notes {
+            if trimmed == ";" {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+
+    result.trim().to_string()
+}
+
+fn detect_keys(notes_section: &str) -> u32 {
+    let first_line = notes_section.lines().next().unwrap_or("");
+    match first_line.trim().trim_matches(':').trim().trim_matches('"') {
+        "dance-single" => 4,
+        "dance-double" => 8,
+        "pump-single" => 5,
+        "pump-double" => 10,
+        "kbx-single" => 7,
+        _ => 4,
+    }
+}
+
+fn detect_difficulty(notes_section: &str) -> String {
+    let lines: Vec<&str> = notes_section.lines().collect();
+    if lines.len() > 1 {
+        lines[1].trim().trim_matches(':').trim().trim_matches('"').to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_bpms(content: &str) -> Vec<(f64, f64)> {
+    let mut bpms = Vec::new();
+    if content.is_empty() {
+        bpms.push((0.0, 120.0));
+        return bpms;
+    }
+    for part in content.split(',') {
+        let part = part.trim();
+        if let Some((beat, bpm)) = part.split_once('=') {
+            let beat: f64 = beat.trim().parse().unwrap_or(0.0);
+            let bpm: f64 = bpm.trim().parse().unwrap_or(120.0);
+            bpms.push((beat, bpm));
+        }
+    }
+    bpms.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if bpms.is_empty() {
+        bpms.push((0.0, 120.0));
+    }
+    bpms
+}
+
+fn parse_stops(content: &str) -> Vec<(f64, f64)> {
+    let mut stops = Vec::new();
+    if content.is_empty() {
+        return stops;
+    }
+    for part in content.split(',') {
+        let part = part.trim();
+        if let Some((beat, seconds)) = part.split_once('=') {
+            let beat: f64 = beat.trim().parse().unwrap_or(0.0);
+            let seconds: f64 = seconds.trim().parse().unwrap_or(0.0);
+            stops.push((beat, seconds));
+        }
+    }
+    stops
+}
+
+fn build_timing(
+    bpms: &[(f64, f64)],
+    stops: &[(f64, f64)],
+    offset: f64,
+) -> Vec<TimingPoint> {
+    let mut points = Vec::new();
+    let mut current_time = -offset * 1000.0;
+
+    for (i, &(beat, bpm)) in bpms.iter().enumerate() {
+        if i > 0 {
+            let prev_beat = bpms[i - 1].0;
+            let prev_bpm = bpms[i - 1].1;
+            let beat_diff = beat - prev_beat;
+            let ms_diff = beat_diff * (60_000.0 / prev_bpm);
+
+            let stop_duration: f64 = stops
+                .iter()
+                .filter(|(s_beat, _)| *s_beat >= prev_beat && *s_beat < beat)
+                .map(|(_, sec)| sec * 1000.0)
+                .sum();
+
+            current_time += ms_diff + stop_duration;
+        }
+
+        points.push(TimingPoint {
+            time_ms: current_time.max(0.0),
+            beat_length: 60_000.0 / bpm,
+            meter: 4,
+            uninherited: true,
+        });
+    }
+
+    points
+}
+
+fn parse_notes_data(
+    notes_section: &str,
+    keys: u32,
+    bpms: &[(f64, f64)],
+    stops: &[(f64, f64)],
+    offset: f64,
+) -> Option<Vec<Note>> {
+    let lines: Vec<&str> = notes_section.lines().collect();
+    if lines.len() < 5 {
+        return None;
+    }
+
+    let chart_lines: Vec<&str> = lines[5..].to_vec();
+
+    let mut notes: Vec<Note> = Vec::new();
+    let mut beats_accumulated: f64 = 0.0;
+
+    let mut in_hold = vec![false; keys as usize];
+    let mut hold_start_time = vec![0.0_f64; keys as usize];
+
+    for measure_str in &chart_lines {
+        let measure = measure_str.trim();
+        if measure == "," || measure == ";" || measure.is_empty() {
+            continue;
+        }
+
+        let rows: Vec<&str> = measure.lines().collect();
+        if rows.is_empty() {
+            beats_accumulated += 4.0;
+            continue;
+        }
+        let rows_per_measure = rows.len() as f64;
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            let beat_in_measure = row_idx as f64 / rows_per_measure;
+            let current_beat = beats_accumulated + beat_in_measure;
+            let time = beat_to_ms(current_beat, bpms, stops, offset);
+
+            let cols: Vec<char> = row.chars().collect();
+            for (col, &ch) in cols.iter().enumerate() {
+                if col >= keys as usize {
+                    break;
+                }
+                match ch {
+                    '1' => {
+                        if in_hold[col] {
+                            notes.push(Note {
+                                time_ms: hold_start_time[col],
+                                column: col as u32,
+                                hold: true,
+                                hold_end_ms: Some(time),
+                            });
+                            in_hold[col] = false;
+                        }
+                        notes.push(Note {
+                            time_ms: time,
+                            column: col as u32,
+                            hold: false,
+                            hold_end_ms: None,
+                        });
+                    }
+                    '2' => {
+                        if in_hold[col] {
+                            notes.push(Note {
+                                time_ms: hold_start_time[col],
+                                column: col as u32,
+                                hold: true,
+                                hold_end_ms: Some(time),
+                            });
+                        }
+                        in_hold[col] = true;
+                        hold_start_time[col] = time;
+                    }
+                    '3' => {
+                        if in_hold[col] {
+                            notes.push(Note {
+                                time_ms: hold_start_time[col],
+                                column: col as u32,
+                                hold: true,
+                                hold_end_ms: Some(time),
+                            });
+                            in_hold[col] = false;
+                        }
+                    }
+                    '4' => {
+                        if in_hold[col] {
+                            notes.push(Note {
+                                time_ms: hold_start_time[col],
+                                column: col as u32,
+                                hold: true,
+                                hold_end_ms: Some(time),
+                            });
+                        }
+                        in_hold[col] = true;
+                        hold_start_time[col] = time;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        beats_accumulated += 4.0;
+    }
+
+    for col in 0..keys as usize {
+        if in_hold[col] {
+            notes.push(Note {
+                time_ms: hold_start_time[col],
+                column: col as u32,
+                hold: true,
+                hold_end_ms: Some(hold_start_time[col] + 1000.0),
+            });
+        }
+    }
+
+    notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+    Some(notes)
+}
+
+fn beat_to_ms(
+    beat: f64,
+    bpms: &[(f64, f64)],
+    stops: &[(f64, f64)],
+    offset: f64,
+) -> f64 {
+    let mut time = -offset * 1000.0;
+    let mut prev_beat = 0.0;
+
+    for i in 0..bpms.len() {
+        let (bpm_beat, bpm) = bpms[i];
+        if beat <= bpm_beat {
+            let beat_diff = beat - prev_beat;
+            if i > 0 {
+                let prev_bpm = bpms[i - 1].1;
+                time += beat_diff * (60_000.0 / prev_bpm);
+            } else {
+                time += beat_diff * (60_000.0 / bpm);
+            }
+            return time.max(0.0);
+        }
+
+        let next_beat = if i + 1 < bpms.len() {
+            bpms[i + 1].0
+        } else {
+            beat
+        };
+
+        let beat_diff = next_beat - prev_beat;
+        time += beat_diff * (60_000.0 / bpm);
+
+        let stop_duration: f64 = stops
+            .iter()
+            .filter(|(s_beat, _)| *s_beat >= prev_beat && *s_beat < next_beat)
+            .map(|(_, sec)| sec * 1000.0)
+            .sum();
+        time += stop_duration;
+
+        prev_beat = next_beat;
+    }
+
+    time.max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_basic_sm() {
+        let content = r#"#TITLE:Test Song;
+#ARTIST:Test Artist;
+#CREDIT:TestMapper;
+#MUSIC:song.ogg;
+#OFFSET:0.000;
+#SAMPLESTART:30.000;
+#BPMS:0.000=120.000;
+#STOPS:;
+#NOTES:
+     dance-single:
+     Hard:
+     10:
+     0.777,0.444,0.111,0.111,0.222:
+0000
+1000
+0100
+0010
+,
+0001
+2000
+0003
+0000
+;
+"#;
+
+        let beatmap = parse_sm(content).unwrap();
+        assert_eq!(beatmap.title, "Test Song");
+        assert_eq!(beatmap.artist, "Test Artist");
+        assert_eq!(beatmap.creator, "TestMapper");
+        assert_eq!(beatmap.keys, 4);
+        assert_eq!(beatmap.preview_time, 30000.0);
+
+        assert!(!beatmap.timing_points.is_empty());
+        assert!((beatmap.timing_points[0].bpm() - 120.0).abs() < 0.01);
+
+        assert!(!beatmap.notes.is_empty());
+        let holds: Vec<_> = beatmap.notes.iter().filter(|n| n.hold).collect();
+        assert_eq!(holds.len(), 1);
+    }
+}

@@ -1,0 +1,74 @@
+use serde::{Deserialize, Serialize};
+
+use super::timing::{SVEvent, TimingPoint};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub time_ms: f64,
+    pub column: u32,
+    pub hold: bool,
+    pub hold_end_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Beatmap {
+    // Metadata
+    pub title: String,
+    pub artist: String,
+    pub creator: String,
+    pub difficulty_name: String,
+    pub source: String,
+    pub tags: String,
+
+    // File references
+    pub audio_filename: String,
+    pub background_filename: Option<String>,
+
+    // Timing
+    pub timing_points: Vec<TimingPoint>,
+    pub sv_events: Vec<SVEvent>,
+    pub preview_time: f64,
+    pub lead_in_ms: f64,
+
+    // Gameplay
+    pub keys: u32,
+    pub notes: Vec<Note>,
+
+    // Source tracking
+    pub source_format: SourceFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceFormat {
+    OsuMania,
+    Etterna,
+}
+
+impl Beatmap {
+    pub fn new(keys: u32) -> Self {
+        Self {
+            title: String::new(),
+            artist: String::new(),
+            creator: String::new(),
+            difficulty_name: String::new(),
+            source: String::new(),
+            tags: String::new(),
+            audio_filename: String::new(),
+            background_filename: None,
+            timing_points: Vec::new(),
+            sv_events: Vec::new(),
+            preview_time: 0.0,
+            lead_in_ms: 0.0,
+            keys,
+            notes: Vec::new(),
+            source_format: SourceFormat::OsuMania,
+        }
+    }
+
+    pub fn duration_ms(&self) -> f64 {
+        self.notes
+            .iter()
+            .map(|n| n.hold_end_ms.unwrap_or(n.time_ms))
+            .fold(0.0, f64::max)
+    }
+}
