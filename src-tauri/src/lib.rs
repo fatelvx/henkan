@@ -204,6 +204,33 @@ fn copy_media(source_dir: &str, filename: &str, dest: &Path, dest_name: &str) ->
 }
 
 #[tauri::command]
+fn read_file_as_data_url(path: String) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(&path).map_err(|e| format!("Failed to read: {}", e))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).map_err(|e| format!("Read error: {}", e))?;
+
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        _ => {
+            if ext == "jpg" || ext == "jpeg" { "image/jpeg" }
+            else if ext == "m4a" { "audio/mp4" }
+            else { "application/octet-stream" }
+        }
+    };
+
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &buf);
+    Ok(format!("data:{};base64,{}", mime, b64))
+}
+
+#[tauri::command]
 fn save_file(path: String, content: String) -> Result<(), String> {
     fs::write(&path, &content).map_err(|e| format!("Failed to save file: {}", e))
 }
@@ -219,6 +246,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             parse_file,
             resolve_file,
+            read_file_as_data_url,
             convert_beatmap,
             export_beatmap,
             save_file
